@@ -86,7 +86,7 @@ def fit_trees(rows, labels, logits, rounds=100):
     return trees
 
 
-def train(weeks, iterations=900):
+def train(weeks, ridge=0.003, rounds=100, sweeps=60):
     rows, labels, aggregate, counts = [], [], [], []
     for _, snapshot, reference in weeks:
         week = week_features(snapshot)
@@ -97,38 +97,35 @@ def train(weeks, iterations=900):
             if game["visits"] < 25000:
                 rows.append(game_features(game, week))
                 labels.append(int(game["id"] in positives))
-    size, dimension = len(rows), len(rows[0])
-    mean = [sum(row[j] for row in rows) / size for j in range(dimension)]
-    scale = [max(0.01, math.sqrt(sum((row[j] - mean[j]) ** 2 for row in rows) / size))
-             for j in range(dimension)]
-    design = [[max(-8, min(8, (v - m) / s)) for v, m, s in zip(row, mean, scale)]
-              for row in rows]
-    bias = math.log(sum(labels) / (size - sum(labels)))
-    coef = [0.0] * dimension
-    # Full-batch Adam with weak ridge regularization preserves rare-event calibration.
-    momentum = [0.0] * (dimension + 1)
-    variance = [0.0] * (dimension + 1)
-    for step in range(1, iterations + 1):
-        grad = [0.0] * (dimension + 1)
-        for row, label in zip(design, labels):
-            error = sigmoid(bias + sum(w * v for w, v in zip(coef, row))) - label
-            grad[-1] += error
-            for j, value in enumerate(row):
-                grad[j] += error * value
-        for j in range(dimension + 1):
-            gradient = grad[j] / size + (0.001 * coef[j] if j < dimension else 0)
-            momentum[j] = 0.9 * momentum[j] + 0.1 * gradient
-            variance[j] = 0.999 * variance[j] + 0.001 * gradient * gradient
-            change = 0.025 * (momentum[j] / (1 - 0.9 ** step)) / (
-                math.sqrt(variance[j] / (1 - 0.999 ** step)) + 1e-8)
-            if j < dimension:
-                coef[j] -= change
-            else:
-                bias -= change
-    logits = [bias + sum(w * v for w, v in zip(coef, row)) for row in design]
-    trees = fit_trees(rows, labels, logits)
-    return {"mean": mean, "scale": scale, "coef": coef, "bias": bias, "trees": trees,
-            "weeks": aggregate, "counts": counts, "bandwidth": [0.035, 0.035]}
+    n, dim = len(rows), len(rows[0])
+    mean = [sum(r[j] for r in rows) / n for j in range(dim)]
+    scale = [max(0.01, math.sqrt(sum((r[j] - mean[j]) ** 2 for r in rows) / n))
+             for j in range(dim)]
+    columns = [[max(-8, min(8, (r[j] - mean[j]) / scale[j])) for r in rows]
+               for j in range(dim)]
+    columns.append([1.0] * n)
+    weights = [0.0] * dim + [math.log(sum(labels) / (n - sum(labels)))]
+    logits = [weights[-1]] * n
+    # Cyclic Newton coordinate descent on the same mean logistic loss.
+    for _ in range(sweeps):
+        probabilities = [sigmoid(z) for z in logits]
+        residual = [y - p for y, p in zip(labels, probabilities)]
+        hessian = [max(0.000001, p * (1 - p)) for p in probabilities]
+        for j, column in enumerate(columns):
+            penalty = ridge * n if j < dim else 0
+            gradient = sum(x * r for x, r in zip(column, residual)) - penalty * weights[j]
+            curvature = sum(x * x * h for x, h in zip(column, hessian)) + penalty
+            change = max(-1, min(1, gradient / max(1e-9, curvature)))
+            weights[j] += change
+            for i, x in enumerate(column):
+                delta = change * x
+                logits[i] += delta
+                residual[i] -= hessian[i] * delta
+    trees = fit_trees(rows, labels, logits, rounds=rounds)
+    # Score-tuned policy settings are fixed across every held-out refit.
+    return dict(mean=mean, scale=scale, coef=weights[:-1], bias=weights[-1], trees=trees,
+                weeks=aggregate, counts=counts, bandwidth=[0.035, 0.035],
+                policy_temperature=0.5, policy_offset=1.0)
 
 
 def run():

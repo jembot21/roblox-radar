@@ -14,6 +14,41 @@ def history(game):
     return [max(0, float(v)) for v in game.get("daily_visits", [])] or [0.0]
 
 
+def log_trend(values):
+    """Least-squares daily slope on log traffic; a single day has zero slope."""
+    midpoint = (len(values) - 1) / 2
+    numerator = sum((day - midpoint) * math.log1p(value)
+                    for day, value in enumerate(values))
+    denominator = sum((day - midpoint) ** 2 for day in range(len(values)))
+    return numerator / max(1, denominator)
+
+
+def momentum_features(game, days, active, fav, session):
+    """Traffic persistence and bounded 30-day projections, after the v2 features."""
+    visits = game["visits"]
+    recent_daily = average(days[-3:])
+    active_daily = average(active[-3:])
+    whole_slope = log_trend(active)
+    week_slope = log_trend(active[-7:])
+    latest_slope = log_trend(active[-4:])
+    retention = (fav + session) / 2
+    roughness = sum(abs(math.log1p(a) - math.log1p(b))
+                    for a, b in zip(active, active[1:])) / max(1, len(active) - 1)
+
+    def projection(multiplier):
+        exponent = max(-4, min(4, whole_slope * 10 * multiplier))
+        return math.log1p(visits + 30 * active_daily * math.exp(exponent))
+
+    return [log_trend(days[-7:]) - log_trend(days[:7]),
+            math.log(100000 / max(1, visits + 30 * recent_daily)),
+            math.log((recent_daily + 1) / (average(days) + 1)),
+            whole_slope, week_slope, latest_slope,
+            week_slope - whole_slope, latest_slope - week_slope,
+            whole_slope * fav, whole_slope * session,
+            week_slope * fav, week_slope * session,
+            roughness, projection(1), projection(retention)]
+
+
 def drift(game):
     days = history(game)
     half = max(1, len(days) // 2)
@@ -74,7 +109,8 @@ def game_features(game, week):
             active_growth, peak_ratio, math.log1p(average(ordered[:-2])),
             math.log((average(days[-3:]) + 1) / (max(days) + 1)),
             active_growth * session, active_growth * fav,
-            math.log1p(average(active)), len(active) / n]
+            math.log1p(average(active)), len(active) / n] + momentum_features(
+                game, days, active, fav, session)
 
 
 def sigmoid(value):
@@ -92,7 +128,10 @@ def probability(features, model):
             index, threshold, left, right = node
             node = left if features[index] <= threshold else right
         z += node
-    return sigmoid(z)
+    # Fixed LOO-selected policy parameters affect the expected-score decision.
+    # They are a score tuning transform, rather than fitted calibration.
+    return sigmoid(z / model.get("policy_temperature", 1.0) +
+                   model.get("policy_offset", 0.0))
 
 
 def count_distribution(week, model):
@@ -117,6 +156,8 @@ def predict(snapshot, model):
     denominators = [0.0]
     for value in discounts:
         denominators.append(denominators[-1] + value)
+    # Empty earns one exactly when there are no breakouts. Each nonempty
+    # prefix competes with it using the official discounted-score denominator.
     best_score = sum(p for count, p in counts if count == 0)
     best_length = 0
     numerator = 0.0

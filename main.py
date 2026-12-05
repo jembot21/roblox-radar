@@ -35,7 +35,7 @@ def week_features(snapshot):
             math.log1p(sum(sum(history(g)) for g in games) / max(1, len(games)))]
 
 
-def base_game_features(game, week):
+def game_features(game, week):
     days = history(game)
     n = len(days)
     half = max(1, n // 2)
@@ -77,41 +77,6 @@ def base_game_features(game, week):
             math.log1p(average(active)), len(active) / n]
 
 
-def game_features(game, week):
-    features = base_game_features(game, week)
-    days = history(game)
-    age = max(1, game.get("days_since_release", len(days)))
-    active = days[-min(len(days), age):]
-
-    def slope(values):
-        center = (len(values) - 1) / 2
-        return sum((i - center) * math.log1p(x) for i, x in enumerate(values)) / max(
-            1, sum((i - center) ** 2 for i in range(len(values))))
-
-    acceleration = slope(days[-7:]) - slope(days[:7])
-    recent_mean = average(days[-3:])
-    projected = game["visits"] + 30 * recent_mean
-    features += [acceleration, math.log(100000 / max(1, projected)),
-                 math.log((recent_mean + 1) / (average(days) + 1))]
-    overall = slope(active)
-    recent = slope(active[-7:])
-    latest = slope(active[-4:])
-    favorites = game.get("favorites", 0) / max(1, game["visits"]) * 20
-    session = game.get("avg_session_min", 0) / 15
-    late = average(active[-3:])
-    persistence = (favorites + session) / 2
-    features += [overall, recent, latest, recent - overall, latest - recent,
-                 overall * favorites, overall * session,
-                 recent * favorites, recent * session,
-                 sum(abs(math.log1p(x) - math.log1p(y))
-                     for x, y in zip(active, active[1:])) / max(1, len(active) - 1),
-                 math.log1p(game["visits"] + 30 * late * math.exp(
-                     max(-4, min(4, overall * 10)))),
-                 math.log1p(game["visits"] + 30 * late * math.exp(
-                     max(-4, min(4, overall * 10 * persistence))))]
-    return features
-
-
 def sigmoid(value):
     return 1 / (1 + math.exp(-max(-40, min(40, value))))
 
@@ -127,8 +92,7 @@ def probability(features, model):
             index, threshold, left, right = node
             node = left if features[index] <= threshold else right
         z += node
-    return sigmoid(z / model.get("policy_temperature", 1.0) +
-                   model.get("policy_offset", 0.0))
+    return sigmoid(z)
 
 
 def count_distribution(week, model):
